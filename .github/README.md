@@ -50,7 +50,12 @@ and to push images to GHCR.
    and GitHub Releases. Publishing only runs on `main`.
 4. `build-images.yml` — runs after a successful source release (or manually)
    and pushes `ghcr.io/<owner>/buildenv:<target>`.
-5. `source-target-test.yml` — build test for Linux, Windows and macOS.
+5. `source-target-test.yml` — build test for Linux, Windows and macOS
+   (cross-compiled to `aarch64-apple-darwin`).
+6. `build-macos-intel.yml` — manual, GitHub-hosted native x86_64 macOS build.
+   It runs on `macos-26-intel` (Xcode with the macOS 26.5 SDK required by
+   Firefox 161), installs GNU `sed` for `scripts/patch.sh`, frees runner disk
+   space and uploads an unsigned test `.dmg` artifact.
 
 ## Notes
 

@@ -1,0 +1,124 @@
+name: macOS Intel build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build macOS Intel (x86_64)
+    # macos-13 is retired; macos-15-intel does not ship the macOS 26.5 SDK
+    # required by Firefox 161. GitHub-hosted Intel is temporary by design.
+    runs-on: macos-26-intel
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode with the macOS 26.5 SDK
+        shell: bash
+        run: |
+          set -eu
+
+          XCODE=""
+          for candidate in /Applications/Xcode_26.6.app /Applications/Xcode_26.5.app; do
+            if [ -d "$candidate" ]; then
+              XCODE="$candidate"
+              break
+            fi
+          done
+          if [ -z "$XCODE" ]; then
+            echo "::error::No Xcode 26.5/26.6 installation found on the runner" >&2
+            exit 1
+          fi
+
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK: $SDK_VERSION"
+          if ! printf '%s\n' "$SDK_VERSION" | awk -F. '{ exit !($1 > 26 || ($1 == 26 && $2 >= 5)) }'; then
+            echo "::error::Firefox $(make -s version) requires macOS SDK >= 26.5, found $SDK_VERSION" >&2
+            exit 1
+          fi
+          echo "XCODE=$XCODE" >> "$GITHUB_ENV"
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          set -eu
+          echo "Disk space before cleanup:"
+          df -h /
+
+          sudo xcrun simctl runtime delete all || true
+
+          for app in /Applications/Xcode*.app; do
+            [ -d "$app" ] || continue
+            case "$app" in
+              "$XCODE"|/Applications/Xcode.app) continue ;;
+            esac
+            echo "Removing $app"
+            sudo rm -rf "$app"
+          done
+
+          sudo rm -rf "$HOME/Library/Android/sdk" /usr/local/share/dotnet /usr/local/share/powershell
+
+          echo "Disk space after cleanup:"
+          df -h /
+
+      # scripts/patch.sh uses GNU `sed -i` syntax, which BSD sed does not accept.
+      - name: Install GNU sed
+        shell: bash
+        run: |
+          set -eu
+          brew install gnu-sed
+          GNU_SED_BIN="$(brew --prefix gnu-sed)/libexec/gnubin"
+          echo "$GNU_SED_BIN" >> "$GITHUB_PATH"
+          export PATH="$GNU_SED_BIN:$PATH"
+          sed --version | head -1
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      # Downloads and GPG-verifies the Firefox tarball, applies patches and
+      # bootstraps Rust/toolchains. `make dir` from the README is not a target.
+      - name: Bootstrap LibreWolf source tree
+        shell: bash
+        run: make bootstrap
+
+      # Native x86_64 build: no --target needed on an Intel host.
+      - name: Build
+        shell: bash
+        run: make build
+
+      # `make package` copies *.tar.xz (Linux naming); call mach directly for DMG.
+      - name: Package
+        shell: bash
+        env:
+          MOZ_PKG_FORMAT: DMG
+        run: |
+          set -eu
+          V="$(make -s version)"
+          R="$(make -s release)"
+          cd "librewolf-$V-$R"
+          ./mach package
+          find obj-* -type f -name '*.dmg' -print
+
+      - name: Upload DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel-test
+          path: librewolf-*/obj-*/dist/*.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Disk usage at end
+        if: always()
+        shell: bash
+        run: df -h /
