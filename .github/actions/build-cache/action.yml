@@ -1,0 +1,99 @@
+name: LibreWolf build cache
+description: Restore and persist Firefox source, locales and sccache state on the self-hosted runner
+
+inputs:
+  target:
+    description: Cache namespace (linux, windows, macos or source)
+    required: true
+  version:
+    description: LibreWolf/Firefox version; defaults to `make version`
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare cache mount
+      shell: bash
+      run: |
+        set -eu
+        mkdir -p /cache/ff-source /cache/l10n /cache/sccache /cache/buildx
+        chmod a+rwx /cache /cache/ff-source /cache/l10n /cache/sccache /cache/buildx 2>/dev/null || true
+
+    - name: Restore Firefox source tarball
+      shell: bash
+      run: |
+        set -eu
+        V="${{ inputs.version }}"
+        [ -n "$V" ] || V="$(make version)"
+        CACHE_DIR="/cache/ff-source/$V"
+        mkdir -p "$CACHE_DIR"
+        for f in "firefox-$V.source.tar.xz" "firefox-$V.source.tar.xz.asc"; do
+          if [ -f "$CACHE_DIR/$f" ] && [ ! -f "$PWD/$f" ]; then
+            echo "Restoring $f from cache"
+            cp -a "$CACHE_DIR/$f" "$PWD/$f"
+          fi
+        done
+
+    - name: Verify Firefox source tarball
+      shell: bash
+      run: |
+        set -eu
+        V="${{ inputs.version }}"
+        [ -n "$V" ] || V="$(make version)"
+        TARBALL="firefox-$V.source.tar.xz"
+        ASC="firefox-$V.source.tar.xz.asc"
+        if [ -f "$TARBALL" ]; then
+          gpg --import assets/MOZILLA_PUBKEY.asc >/dev/null 2>&1 || true
+          if [ -f "$ASC" ]; then
+            echo "Verifying $TARBALL"
+            gpg --verify "$ASC" "$TARBALL"
+          else
+            echo "::warning::$ASC missing; removing cached tarball so make can download and verify it"
+            rm -f "$TARBALL"
+          fi
+        fi
+
+    - name: Persist Firefox source tarball
+      shell: bash
+      run: |
+        set -eu
+        V="${{ inputs.version }}"
+        [ -n "$V" ] || V="$(make version)"
+        CACHE_DIR="/cache/ff-source/$V"
+        mkdir -p "$CACHE_DIR"
+        for f in "firefox-$V.source.tar.xz" "firefox-$V.source.tar.xz.asc"; do
+          if [ -f "$PWD/$f" ]; then
+            cp -a "$PWD/$f" "$CACHE_DIR/$f"
+          fi
+        done
+
+    - name: Prepare locale cache
+      shell: bash
+      run: |
+        set -eu
+        V="${{ inputs.version }}"
+        [ -n "$V" ] || V="$(make version)"
+        WEEK="$(date +%G-W%V)"
+        D="/cache/l10n/$V-$WEEK"
+        mkdir -p "$D"
+        echo "L10N_CACHE=$D" >> "$GITHUB_ENV"
+        if [ -d "$D/en-US" ]; then
+          echo "SKIP_FETCHING_LOCALES=1" >> "$GITHUB_ENV"
+          echo "Using populated locale cache: $D"
+        else
+          echo "Locale cache is empty; patch.sh will fetch and populate it"
+        fi
+
+    - name: Configure sccache
+      shell: bash
+      run: |
+        set -eu
+        HASH="$(sha256sum docker/Dockerfile.* | sha256sum | cut -c1-12)"
+        DIR="/cache/sccache/${{ inputs.target }}/$HASH"
+        mkdir -p "$DIR"
+        echo "SCCACHE_DIR=$DIR" >> "$GITHUB_ENV"
+        echo "SCCACHE_CACHE_SIZE=20G" >> "$GITHUB_ENV"
+        echo "SCCACHE_BASEDIRS=$PWD:/cache:/root/.mozbuild" >> "$GITHUB_ENV"
+        echo "SCCACHE_DIRECT=false" >> "$GITHUB_ENV"
+        echo "sccache dir: $DIR"

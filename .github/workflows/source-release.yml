@@ -1,0 +1,135 @@
+name: Create Source Code Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-source:
+    runs-on: epsilon
+    container:
+      image: librewolf.dev/librewolf/buildenv:dind
+      volumes:
+        - /opt/librewolf-cache:/cache:rw
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Restore build cache
+        uses: ./.github/actions/build-cache
+        with:
+          target: source
+
+      - name: Make LibreWolf source archive
+        env:
+          SIGNING_KEY: ${{ github.ref == 'refs/heads/main' && secrets.SIGNING_KEY || '' }}
+        run: |
+          make tarball
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: librewolf-source
+          path: |
+            librewolf-*.source.tar.gz
+            librewolf-*.source.tar.gz.sha256sum
+            librewolf-*.source.tar.gz.sha512sum
+            librewolf-*.source.tar.gz.sig
+          retention-days: 7
+
+  publish-release:
+    if: github.ref == 'refs/heads/main'
+    needs: [build-source]
+    runs-on: epsilon
+    container:
+      image: librewolf.dev/librewolf/buildenv:release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+
+      - name: Set variables
+        id: version
+        run: |
+          echo "VERSION=$(make version)" >> "$GITHUB_OUTPUT"
+          echo "RELEASE=$(make release)" >> "$GITHUB_OUTPUT"
+          echo "TAG=$(make version)-$(make release)" >> "$GITHUB_OUTPUT"
+
+      - name: Check signing key
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "SIGNING_KEY is not defined; don't publish an unsigned release" >&2
+            exit 1
+          fi
+
+      - name: Upload to S3
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+          S3_KEY: ${{ secrets.S3_KEY }}
+          S3_SECRET: ${{ secrets.S3_SECRET }}
+          S3_PUBLIC_URL: ${{ vars.S3_PUBLIC_URL }}
+        run: |
+          set -eu
+          for required_var in S3_ENDPOINT S3_BUCKET S3_KEY S3_SECRET S3_PUBLIC_URL; do
+            if [ -z "${!required_var:-}" ]; then
+              echo "Error: '$required_var' is not set" >&2
+              exit 1
+            fi
+          done
+
+          TAG="${{ steps.version.outputs.TAG }}"
+          FILES=(
+            "librewolf-${TAG}.source.tar.gz"
+            "librewolf-${TAG}.source.tar.gz.sha256sum"
+            "librewolf-${TAG}.source.tar.gz.sha512sum"
+          )
+
+          if [ -n "${SIGNING_KEY:-}" ]; then
+            FILES+=("librewolf-${TAG}.source.tar.gz.sig")
+          fi
+
+          for FILE in "${FILES[@]}"; do
+            S3_PATH="/librewolf-source/${TAG}/${FILE}"
+            echo "-> Uploading ${FILE} to S3" >&2
+            if ! s3cmd put "${FILE}" "s3://${S3_BUCKET}${S3_PATH}" \
+              --access_key="$S3_KEY" \
+              --secret_key="$S3_SECRET" \
+              --host="$S3_ENDPOINT" \
+              --host-bucket="$S3_ENDPOINT" \
+              --guess-mime-type \
+              --no-mime-magic >&2; then
+              echo "Error: Failed to upload ${FILE} to S3" >&2
+              exit 1
+            fi
+            echo "${S3_PUBLIC_URL}${S3_PATH}"
+          done
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.version.outputs.TAG }}
+          name: LibreWolf Source v${{ steps.version.outputs.TAG }}
+          body: |
+            ## LibreWolf Source Release v${{ steps.version.outputs.TAG }}
+
+            Built by workflow [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }})
+          fail_on_unmatched_files: false
+          files: |
+            librewolf-*.source.tar.gz
+            librewolf-*.source.tar.gz.sha256sum
+            librewolf-*.source.tar.gz.sha512sum
+            librewolf-*.source.tar.gz.sig

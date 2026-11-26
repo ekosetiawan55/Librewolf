@@ -1,0 +1,27 @@
+Make the insecure site UI element more obvious
+---
+diff --git a/browser/themes/shared/identity-block/identity-block.css b/browser/themes/shared/identity-block/identity-block.css
+index 2e369abc22..64e208929c 100644
+--- a/browser/themes/shared/identity-block/identity-block.css
++++ b/browser/themes/shared/identity-block/identity-block.css
+@@ -343,6 +343,8 @@
+   display: none;
+ }
+ 
++
++
+ @media -moz-pref("browser.urlbar.trustPanel.featureGate") {
+   #urlbar {
+     /* The *tracker-count* animations trigger reflows, but those shouldn't affect
+@@ -360,6 +362,11 @@
+     display: none;
+   }
+ 
++  #trust-icon-container.insecure {
++    border: 1px solid var(--border-color-error);
++    color: var(--text-color-error);
++  }
++
+   #trust-icon-container {
+     --tracker-count-duration: 110ms;
+     --tracker-count-easing: cubic-bezier(0.2, 0.8, 0.2, 1);

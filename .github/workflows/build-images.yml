@@ -1,0 +1,87 @@
+name: Docker Image
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Create Source Code Release"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-images:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: tiny
+    strategy:
+      matrix:
+        target: [windows, macos, linux, dind, release]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login to Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve version and source URLs
+        id: meta
+        run: |
+          set -eu
+          REPO="${{ vars.SOURCE_REPO || github.repository }}"
+          VERSION="$(curl -qfA "" --no-sessionid --proto =https --tlsv1.2 \
+            "https://api.github.com/repos/$REPO/releases/latest" | grep -m1 '"tag_name"' | cut -d'"' -f4)"
+          if [ -z "$VERSION" ]; then
+            echo "Could not resolve latest release tag for $REPO" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+
+          SOURCE_BASE="${{ vars.S3_PUBLIC_URL }}"
+          if [ -z "$SOURCE_BASE" ]; then
+            echo "S3_PUBLIC_URL is not set" >&2
+            exit 1
+          fi
+          echo "SOURCE_BASE=$SOURCE_BASE" >> "$GITHUB_OUTPUT"
+
+          SIGNMAR_URL="${{ vars.SIGNMAR_URL }}"
+          if [ -z "$SIGNMAR_URL" ]; then
+            SIGNMAR_URL="${SOURCE_BASE}/librewolf-assets/signmar/signmar"
+          fi
+          if ! curl -qfI --proto =https --tlsv1.2 "$SIGNMAR_URL" >/dev/null 2>&1; then
+            echo "::warning::signmar mirror not reachable, falling back to librewolf.dev"
+            SIGNMAR_URL="https://librewolf.dev/api/packages/librewolf/generic/signmar/latest/signmar"
+          fi
+          echo "SIGNMAR_URL=$SIGNMAR_URL" >> "$GITHUB_OUTPUT"
+
+          echo "Building docker for target: ${{ matrix.target }} using docker/Dockerfile.${{ matrix.target }} (version $VERSION)"
+
+      - name: Prepare local build cache
+        run: mkdir -p "/opt/librewolf-cache/buildx/${{ matrix.target }}"
+
+      - name: Build and push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.${{ matrix.target }}
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/buildenv:${{ matrix.target }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.VERSION }}
+            SOURCE_BASE_URL=${{ steps.meta.outputs.SOURCE_BASE }}
+            FORGE_URL=${{ github.server_url }}
+            FORGE_REPO_OWNER=${{ github.repository_owner }}
+            PUBKEY=${{ vars.PUBKEY }}
+            DOCKER_GPG_KEY=${{ vars.DOCKER_GPG_KEY }}
+            OSSIGN_ASC_KEY=${{ vars.OSSIGN_ASC_KEY }}
+            SIGNMAR_URL=${{ steps.meta.outputs.SIGNMAR_URL }}
+          cache-from: type=local,src=/opt/librewolf-cache/buildx/${{ matrix.target }}
+          cache-to: type=local,dest=/opt/librewolf-cache/buildx/${{ matrix.target }},mode=max
